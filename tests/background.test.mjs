@@ -9,18 +9,23 @@ import { fileURLToPath } from 'node:url';
 
 const EXT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-function boot(server) {
-  const store = {};
+function boot(server, opts = {}) {
+  const store = {}, session = opts.session || {};
+  const area = (data) => ({
+    get: async (keys) => { const out = {}; for (const k of [].concat(keys)) if (k in data) out[k] = structuredClone(data[k]); return out; },
+    set: async (obj) => { for (const k of Object.keys(obj)) data[k] = structuredClone(obj[k]); },
+    remove: async (keys) => { for (const k of [].concat(keys)) delete data[k]; },
+  });
+  const clock = { ahead: 0 };
+  class FakeDate extends Date { static now() { return Date.now() + clock.ahead; } }
   let listener = null;
   const alarms = {};
   const ctx = {
-    console, setTimeout: (fn) => setTimeout(fn, 0), clearTimeout, Promise, Date, JSON, Object, URL,
+    console, setTimeout: (fn) => setTimeout(fn, 0), clearTimeout, Promise, Date: FakeDate, JSON, Object, URL,
+    crypto: globalThis.crypto, TextEncoder, AbortController, Uint8Array, Array,
     chrome: {
       runtime: { getManifest: () => ({ version: '9.9.9' }), onMessage: { addListener: (fn) => { listener = fn; } } },
-      storage: { local: {
-        get: async (keys) => { const out = {}; for (const k of [].concat(keys)) if (k in store) out[k] = structuredClone(store[k]); return out; },
-        set: async (obj) => { for (const k of Object.keys(obj)) store[k] = structuredClone(obj[k]); },
-      } },
+      storage: Object.assign({ local: area(store) }, opts.noSessionStorage ? {} : { session: area(session) }),
       alarms: { create: (n, o) => { alarms[n] = o; }, clear: (n) => { delete alarms[n]; }, onAlarm: { addListener: () => {} } },
     },
     fetch: async (url, init) => server(url, init),
@@ -35,23 +40,35 @@ function boot(server) {
   const from = (msg) => PAGE.includes(msg.type)
     ? { tab: { url: 'https://' + ((msg.session && msg.session.site) || msg.site) + '/chat/x' } } : {};
   const send = (msg, sender) => new Promise((resolve) => listener(msg, sender || from(msg), (r) => resolve(r === undefined ? r : JSON.parse(JSON.stringify(r)))));
-  return { send, store, alarms };
+  return { send, store, session, alarms, clock };
 }
 
 const json = (status, body) => ({ status, ok: status >= 200 && status < 300, json: async () => body });
 
+// A fake Praxos. Until exchange(200) is called it is a server from before session tokens: no such route.
 function praxos() {
   const calls = [];
-  let approved = false, ingestStatus = 200;
+  let approved = false, ingestStatus = 200, exchangeStatus = 404, refuseSessions = false, minted = 0, deviceOk = true;
   const server = async (url, init) => {
-    const body = JSON.parse(init.body);
-    calls.push({ url, body, auth: (init.headers || {}).Authorization });
+    const body = init.body ? JSON.parse(init.body) : null;
+    const auth = (init.headers || {}).Authorization;
+    calls.push({ url, body, auth });
+    if (url === 'https://hooks.mypraxos.com/api/mcp/session-token') {
+      if (exchangeStatus !== 200) return json(exchangeStatus, { detail: 'Not Found' });
+      if (!deviceOk || auth !== 'Bearer pxwb_abc_secret') return json(401, { detail: 'Invalid token' });
+      return json(200, { session_token: 'pxst_s' + (++minted) + '.sig', token_type: 'Bearer', expires_in: 3600 });
+    }
+    if (url.includes('/ingress/') && String(auth).startsWith('Bearer pxst_') && refuseSessions) return json(401, { detail: 'Invalid token' });
+    if (url.includes('/ingress/') && !String(auth).startsWith('Bearer pxst_') && !deviceOk) return json(401, { detail: 'Invalid token' });
     if (url.endsWith('/auth/device-link/start')) return json(200, { success: true, data: { user_code: 'ABCD-1234', poll_secret: 'POLLSECRET', verification_url: 'https://app.mypraxos.com/?overlay=link-device', expires_in: 600 } });
     if (url.endsWith('/auth/device-link/poll')) return json(200, { success: true, data: approved ? { status: 'approved', token: 'pxwb_abc_secret' } : { status: 'pending' } });
     if (url.includes('/ingress/agent-cli/web-chat/messages')) return json(ingestStatus, { status: 'ok' });
     return json(404, {});
   };
   return { server, calls, approve: () => { approved = true; }, ingest: (s) => { ingestStatus = s; },
+           exchange: (s) => { exchangeStatus = s; }, refuseSessions: (on) => { refuseSessions = on; },
+           revoke: () => { deviceOk = false; },
+           exchanges: () => calls.filter(c => c.url.endsWith('/api/mcp/session-token')),
            ingests: () => calls.filter(c => c.url.includes('/ingress/')) };
 }
 
@@ -62,9 +79,9 @@ const session = (n = 3, extra = {}) => ({
   ...extra,
 });
 
-async function signedIn() {
+async function signedIn(opts) {
   const p = praxos();
-  const b = boot(p.server);
+  const b = boot(p.server, opts);
   p.approve();
   await b.send({ type: 'sign-in' });
   for (let i = 0; i < 50 && !b.store.token; i++) await new Promise(r => setTimeout(r, 5));
@@ -195,4 +212,128 @@ test('sign-in refuses an approval address that is not Praxos', async () => {
     assert.equal(r.ok, false, bad);
     assert.equal((await b.send({ type: 'state' })).link, null);
   }
+});
+
+// ---- session tokens ------------------------------------------------------------
+
+test('session token: the sign-in token is exchanged once and saves carry the session token', async () => {
+  const { p, b } = await signedIn();
+  p.exchange(200);
+  assert.deepEqual(await b.send({ type: 'ship', session: session(450) }), { ok: true, sent: 450 });
+  assert.deepEqual(await b.send({ type: 'ship', session: session(451) }), { ok: true, sent: 1 });
+  assert.deepEqual(p.exchanges().map(c => [c.auth, c.body]), [['Bearer pxwb_abc_secret', null]]);
+  assert.deepEqual(p.ingests().map(c => c.auth), Array(4).fill('Bearer pxst_s1.sig'));
+  // Kept in session storage only, under a hash of the sign-in token; nothing of it in local storage or the popup.
+  assert.equal(b.session.session.token, 'pxst_s1.sig');
+  assert.match(b.session.session.key, /^[0-9a-f]{64}$/);
+  assert.equal(JSON.stringify(b.session).includes('pxwb_'), false);
+  assert.equal(JSON.stringify(b.store).includes('pxst_'), false);
+  assert.equal(JSON.stringify(await b.send({ type: 'state' })).includes('pxst_'), false);
+});
+
+test('session token: a restarted worker finds it again without an exchange', async () => {
+  const { p, b } = await signedIn();
+  p.exchange(200);
+  await b.send({ type: 'ship', session: session(3) });
+  const again = boot(p.server, { session: b.session });        // the worker was stopped and started; storage stayed
+  Object.assign(again.store, b.store);
+  assert.deepEqual(await again.send({ type: 'ship', session: session(5) }), { ok: true, sent: 2 });
+  assert.equal(p.exchanges().length, 1);
+  assert.equal(p.ingests()[1].auth, 'Bearer pxst_s1.sig');
+});
+
+test('session token: a server without the route gets the sign-in token and is not asked again for ten minutes', async () => {
+  const { p, b } = await signedIn();
+  for (const n of [3, 5, 7]) assert.equal((await b.send({ type: 'ship', session: session(n) })).ok, true);
+  assert.equal(p.exchanges().length, 1);
+  assert.deepEqual(p.ingests().map(c => c.auth), Array(3).fill('Bearer pxwb_abc_secret'));
+  assert.equal((await b.send({ type: 'state' })).last_error, null);
+  b.clock.ahead = 9 * 60 * 1000;
+  await b.send({ type: 'ship', session: session(9) });
+  assert.equal(p.exchanges().length, 1);
+  b.clock.ahead = 10 * 60 * 1000 + 5000;
+  p.exchange(200);                                              // the server has been upgraded meanwhile
+  await b.send({ type: 'ship', session: session(11) });
+  assert.equal(p.exchanges().length, 2);
+  assert.equal(p.ingests().at(-1).auth, 'Bearer pxst_s1.sig');
+});
+
+test('session token: a server error or no network at the exchange falls back the same way', async () => {
+  for (const how of [500, 405, 'network']) {
+    const { p, b } = await signedIn();
+    const real = p.server;
+    const b2 = boot(async (url, init) => {
+      if (how === 'network' && url.endsWith('/session-token')) { p.calls.push({ url, auth: init.headers.Authorization }); throw new TypeError('Failed to fetch'); }
+      return real(url, init);
+    });
+    Object.assign(b2.store, b.store);
+    if (how !== 'network') p.exchange(how);
+    assert.deepEqual(await b2.send({ type: 'ship', session: session(3) }), { ok: true, sent: 3 }, String(how));
+    assert.deepEqual(await b2.send({ type: 'ship', session: session(4) }), { ok: true, sent: 1 }, String(how));
+    assert.equal(p.exchanges().length, 1, String(how));
+    assert.deepEqual(p.ingests().map(c => c.auth), Array(2).fill('Bearer pxwb_abc_secret'));
+  }
+});
+
+test('session token: one about to run out is exchanged again', async () => {
+  const { p, b } = await signedIn();
+  p.exchange(200);
+  await b.send({ type: 'ship', session: session(3) });
+  b.clock.ahead = (3600 - 90) * 1000;
+  await b.send({ type: 'ship', session: session(4) });
+  assert.equal(p.exchanges().length, 1);
+  b.clock.ahead = (3600 - 30) * 1000;
+  await b.send({ type: 'ship', session: session(5) });
+  assert.deepEqual(p.ingests().map(c => c.auth), ['Bearer pxst_s1.sig', 'Bearer pxst_s1.sig', 'Bearer pxst_s2.sig']);
+});
+
+test('session token: a refused one is retried with the sign-in token and the browser stays signed in', async () => {
+  const { p, b } = await signedIn();
+  p.exchange(200);
+  await b.send({ type: 'ship', session: session(3) });
+  p.refuseSessions(true);
+  assert.deepEqual(await b.send({ type: 'ship', session: session(5) }), { ok: true, sent: 2 });
+  assert.deepEqual(await b.send({ type: 'ship', session: session(6) }), { ok: true, sent: 1 });
+  assert.deepEqual(p.ingests().map(c => c.auth),
+                   ['Bearer pxst_s1.sig', 'Bearer pxst_s1.sig', 'Bearer pxwb_abc_secret', 'Bearer pxwb_abc_secret']);
+  assert.equal(p.exchanges().length, 1);                        // dropped, and not asked for again yet
+  assert.equal(JSON.stringify(b.session).includes('pxst_'), false);
+  const st = await b.send({ type: 'state' });
+  assert.equal(st.signed_in, true);
+  assert.equal(st.last_error, null);
+});
+
+test('session token: only a refused sign-in token signs the browser out', async () => {
+  const { p, b } = await signedIn();
+  p.exchange(200);
+  await b.send({ type: 'ship', session: session(3) });
+  p.refuseSessions(true); p.revoke();
+  assert.equal((await b.send({ type: 'ship', session: session(5) })).why, 'signed-out');
+  assert.deepEqual(p.ingests().slice(1).map(c => c.auth), ['Bearer pxst_s1.sig', 'Bearer pxwb_abc_secret']);
+  assert.equal((await b.send({ type: 'state' })).signed_in, false);
+});
+
+test('session token: disconnecting or signing in again forgets it', async () => {
+  const { p, b } = await signedIn();
+  p.exchange(200);
+  await b.send({ type: 'ship', session: session(3) });
+  assert.equal(b.session.session.token, 'pxst_s1.sig');
+  await b.send({ type: 'sign-out' });
+  assert.equal('session' in b.session, false);
+  // A session kept for another sign-in token is never used for this one.
+  b.session.session = { key: 'f'.repeat(64), token: 'pxst_other.sig', expires_at: Date.now() + 3600000 };
+  await b.send({ type: 'sign-in' });
+  for (let i = 0; i < 50 && !b.store.token; i++) await new Promise(r => setTimeout(r, 5));
+  b.session.session = { key: 'f'.repeat(64), token: 'pxst_other.sig', expires_at: Date.now() + 3600000 };
+  await b.send({ type: 'ship', session: session(5) });
+  assert.equal(p.ingests().at(-1).auth, 'Bearer pxst_s2.sig');
+});
+
+test('session token: a browser without session storage still saves', async () => {
+  const { p, b } = await signedIn({ noSessionStorage: true });
+  p.exchange(200);
+  assert.deepEqual(await b.send({ type: 'ship', session: session(3) }), { ok: true, sent: 3 });
+  assert.deepEqual(await b.send({ type: 'ship', session: session(4) }), { ok: true, sent: 1 });
+  assert.equal(p.exchanges().length, 1);
+  assert.equal(JSON.stringify(b.store).includes('pxst_'), false);
 });

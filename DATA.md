@@ -47,6 +47,12 @@ To `hooks.mypraxos.com` over HTTPS, authenticated with a token made for this
 browser when you connected it. Sign-in uses `api.mypraxos.com`. Nothing is
 sent anywhere else.
 
+That token does not expire, so it is not what a save carries. The extension
+presents it to `hooks.mypraxos.com` to get a session token that lasts about
+an hour and sends that instead. The permanent token is still sent when the
+session token is asked for, and to a server that does not hand out session
+tokens or refuses one.
+
 Saved chats belong to your personal space in Praxos. They are not shared with
 a team server.
 
@@ -55,6 +61,9 @@ a team server.
 The Praxos token, your switches, and for each conversation its title, the
 time of the last message sent and a short fingerprint of its most recent
 messages, so the same message is not sent twice. No message text is kept.
+
+The session token is kept in the browser's session storage, which is held in
+memory, is not readable by web pages and is emptied when the browser closes.
 
 ## Stopping
 

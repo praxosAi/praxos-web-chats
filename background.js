@@ -8,6 +8,7 @@ var VERSION = chrome.runtime.getManifest().version;
 var API = 'https://api.mypraxos.com/api';                                  // sign-in (device link)
 var INGEST = 'https://hooks.mypraxos.com/ingress/agent-cli/web-chat/messages';
 var SITES = ['claude.ai', 'chatgpt.com'];
+var EXCHANGE = 'https://hooks.mypraxos.com/api/mcp/session-token';         // same server as INGEST
 var BATCH_COUNT = 200, BATCH_BYTES = 400 * 1024;
 var POLL_MS = 3000;
 
@@ -31,6 +32,70 @@ async function allowed(site, sessionId) {
   return { yes: true };
 }
 
+// ---- session token ------------------------------------------------------------
+// The token from sign-in never expires, so it is not what a save carries. It is
+// presented to the server once for a session token that lasts about an hour, and
+// that one is sent instead. The session token lives in chrome.storage.session:
+// in memory, gone when the browser closes, not readable by pages, and still
+// there when this worker is restarted (a variable would be lost every time the
+// worker goes idle). It is never put in chrome.storage.local.
+// A server that has no such route, or does not answer in a few seconds, gets
+// the sign-in token as before, and is not asked again for ten minutes.
+var SESSION_REFRESH_MS = 60 * 1000, SESSION_BACKOFF_MS = 10 * 60 * 1000, EXCHANGE_TIMEOUT_MS = 3000;
+var sessionArea = (chrome.storage && chrome.storage.session) || null;
+var sessionMem = null;   // only where the browser has no session storage
+
+async function sessionGet() {
+  if (!sessionArea) return sessionMem;
+  return (await sessionArea.get('session')).session || null;
+}
+async function sessionPut(value) {
+  if (!sessionArea) { sessionMem = value; return; }
+  if (value) await sessionArea.set({ session: value }); else await sessionArea.remove('session');
+}
+
+// What is kept is filed under a hash of the sign-in token it was made for, so after a new sign-in it is not used.
+async function tokenKey(token) {
+  var hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  return Array.prototype.map.call(new Uint8Array(hash), function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
+}
+
+// {token, expires_in} from the exchange, or null for any answer that is not a session token.
+async function exchange(token) {
+  var stop = new AbortController();
+  var timer = setTimeout(function () { stop.abort(); }, EXCHANGE_TIMEOUT_MS);
+  try {
+    var res = await fetch(EXCHANGE, { method: 'POST', headers: { Authorization: 'Bearer ' + token }, signal: stop.signal });
+    if (res.status !== 200) return null;
+    var d = await res.json();
+    if (!d || typeof d.session_token !== 'string' || !/^pxst_[A-Za-z0-9._=-]+$/.test(d.session_token)) return null;
+    if (typeof d.expires_in !== 'number' || !(d.expires_in > 0)) return null;
+    return { token: d.session_token, expires_in: d.expires_in };
+  } catch (e) { return null; } finally { clearTimeout(timer); }
+}
+
+var bearerQueue = Promise.resolve();   // one exchange at a time, however many chats are being saved
+function bearerFor(token) {
+  var run = bearerQueue.then(function () { return bearerNow(token); });
+  bearerQueue = run.catch(function () {});
+  return run.catch(function () { return token; });
+}
+async function bearerNow(token) {
+  var key = await tokenKey(token), now = Date.now(), s = await sessionGet();
+  if (s && s.key === key) {
+    if (s.token && s.expires_at - now > SESSION_REFRESH_MS) return s.token;
+    if (s.retry_after > now) return token;
+  }
+  var got = await exchange(token);
+  if (!got) { await sessionPut({ key: key, retry_after: Date.now() + SESSION_BACKOFF_MS }); return token; }
+  await sessionPut({ key: key, token: got.token, expires_at: Date.now() + got.expires_in * 1000 });
+  return got.token;
+}
+// The server refused the session token: forget it and leave the exchange alone for a while.
+async function sessionRefused(token) {
+  try { await sessionPut({ key: await tokenKey(token), retry_after: Date.now() + SESSION_BACKOFF_MS }); } catch (e) {}
+}
+
 // ---- shipping ---------------------------------------------------------------
 var chains = {};   // one ship at a time per conversation, so two reads of it cannot interleave
 
@@ -52,20 +117,27 @@ async function shipNow(session, imported) {
   var sent = 0;
   var groups = C.batches(pick.send, BATCH_COUNT, BATCH_BYTES);
   for (var i = 0; i < groups.length; i++) {
-    var res = await fetch(INGEST, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify({
-        session_id: session.session_id,
-        project_dir: session.site,          // names the session "Web: claude.ai"
-        project_slug: session.site,
-        machine_name: 'browser',
-        shipper_version: 'web-ext-' + VERSION,
-        imported: !!imported,
-        session_summary: session.title || null,
-        messages: groups[i]
-      })
+    var body = JSON.stringify({
+      session_id: session.session_id,
+      project_dir: session.site,          // names the session "Web: claude.ai"
+      project_slug: session.site,
+      machine_name: 'browser',
+      shipper_version: 'web-ext-' + VERSION,
+      imported: !!imported,
+      session_summary: session.title || null,
+      messages: groups[i]
     });
+    var post = function (bearer) {
+      return fetch(INGEST, { method: 'POST', body: body,
+                             headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + bearer } });
+    };
+    var bearer = await bearerFor(token);
+    var res = await post(bearer);
+    if (res.status === 401 && bearer !== token) {
+      // A refused session token says nothing about the sign-in: this batch goes again with the sign-in token.
+      await sessionRefused(token);
+      res = await post(token);
+    }
     if (res.status === 401) {
       await set({ token: null, last_error: 'Praxos no longer accepts this sign-in. Connect again.' });
       return { ok: false, why: 'signed-out' };
@@ -144,6 +216,7 @@ async function pollOnce() {
   catch (e) { return 'pending'; }
   if (d.status === 'approved' && d.token) {
     await set({ token: d.token, link: null, last_error: null });
+    await sessionPut(null).catch(function () {});
     chrome.alarms.clear('link-poll');
     return 'approved';
   }
@@ -187,7 +260,11 @@ async function handle(msg) {
     case 'state': return popupState();
     case 'sign-in': return signIn();
     case 'poll': return { status: await pollOnce() };
-    case 'sign-out': await set({ token: null, link: null }); chrome.alarms.clear('link-poll'); return { ok: true };
+    case 'sign-out':
+      await set({ token: null, link: null });
+      await sessionPut(null).catch(function () {});
+      chrome.alarms.clear('link-poll');
+      return { ok: true };
     case 'set-site': {
       var s = await settings(); s.enabled[msg.site] = !!msg.on; await set({ enabled: s.enabled }); return { ok: true };
     }
