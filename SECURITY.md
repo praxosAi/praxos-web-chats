@@ -17,7 +17,8 @@ we treat these as serious:
   outside claude.ai and chatgpt.com, or send data to anywhere but Praxos.
 - Anything that sends data the documentation ([DATA.md](DATA.md)) says is not
   sent.
-- Anything that exposes the Praxos token or a site's session token.
+- Anything that exposes the Praxos token, the Praxos session token made from
+  it, or a site's session token.
 
 ## Supported versions
 
